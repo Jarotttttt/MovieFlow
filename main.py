@@ -1,215 +1,173 @@
 import ctypes
-try:
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('movieflow.app.1.0')
-except Exception:
-    pass
-import time, re, requests, threading
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.chrome.service import Service
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from ui.app_ui import AppUI
+import customtkinter as ctk
 
-PASSWORD = "Rahasia123!"
-UA       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+from config import APP_ID, APP_NAME, APP_VERSION
+from core import AccountCreator, DriverManager
+from ui import AppUI
 
-_active_drivers = []
-_drivers_lock = threading.Lock()
-
-def close_all_drivers():
-    with _drivers_lock:
-        for d in _active_drivers[:]:
-            try:
-                d.quit()
-            except:
-                pass
-        _active_drivers.clear()
-
-# ── Email helpers ──
-def get_guerrilla_email():
-    try:
-        r = requests.get("https://www.guerrillamail.com/ajax.php?f=get_email_address",
-                         headers={"User-Agent": UA})
-        d = r.json()
-        return d.get("email_addr"), d.get("sid_token")
-    except Exception:
-        return None, None
-
-def get_guerrilla_emails(sid_token):
-    r = requests.get(
-        f"https://www.guerrillamail.com/ajax.php?f=get_email_list&offset=0&sid_token={sid_token}",
-        headers={"User-Agent": UA})
-    return r.json().get("list", [])
-
-def get_guerrilla_email_content(email_id, sid_token):
-    r = requests.get(
-        f"https://www.guerrillamail.com/ajax.php?f=fetch_email&email_id={email_id}&sid_token={sid_token}",
-        headers={"User-Agent": UA})
-    return r.json()
-
-def get_verification_link(sid_token, timeout=120, stop_check=None):
-    start = time.time()
-    while time.time() - start < timeout:
-        if stop_check and stop_check():
-            return None
-        for mail in get_guerrilla_emails(sid_token):
-            content = get_guerrilla_email_content(mail.get("mail_id"), sid_token)
-            body = content.get("mail_body") or content.get("mail_body_html") or ""
-            m = re.search(r'(https?://[^\s"\'<>]+(?:activate|confirm|verify|verification)[^\s"\'<>]*)', body)
-            if m:
-                return m.group(1)
-        if stop_check and stop_check():
-            return None
-        time.sleep(2)
-    return None
-
-
-def create_account(index, log_func, stop_check=None):
-    driver = None
-    try:
-        opts = webdriver.ChromeOptions()
-        opts.add_argument("--disable-blink-features=AutomationControlled")
-        opts.add_argument("--disable-gpu")
-        opts.add_argument("--no-sandbox")
-        opts.add_argument("--window-size=1280,720")
-        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
-        svc = Service()
-
-        driver = webdriver.Chrome(service=svc, options=opts)
-        with _drivers_lock:
-            _active_drivers.append(driver)
-        driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-
-        email, sid = get_guerrilla_email()
-        if not email:
-            log_func(f"[{index}] Failed to get email")
-            return
-        log_func(f"[{index}] Email: {email}")
-
-        def s(): return stop_check and stop_check()
-        if s(): return
-
-        driver.get("https://movieflow.ai/signup")
-        wait = WebDriverWait(driver, 10)
-
-        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "input[type='email']"))).send_keys(email)
-        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "input[type='password']"))).send_keys(PASSWORD)
-
-        btn = driver.find_element(By.XPATH, "//button[contains(text(), 'Sign Up')]")
-        driver.execute_script("arguments[0].click();", btn)
-        log_func(f"[{index}] Signup sent")
-
-        link = get_verification_link(sid, stop_check=stop_check)
-        if not link:
-            if stop_check and stop_check():
-                log_func(f"[{index}] Dihentikan")
-            else:
-                log_func(f"[{index}] No verification link")
-            return
-        if s(): return
-
-        driver.get(link)
-        time.sleep(3)
-        url = driver.current_url
-        if any(x in url for x in ["dashboard", "home", "app"]):
-            log_func(f"[{index}] Auto-logged in")
-        else:
-            log_func(f"[{index}] Manual login...")
-            if s(): return
-            driver.get("https://movieflow.ai/login")
-            time.sleep(2)
-            if s(): return
-            driver.find_element(By.ID, "email").send_keys(email)
-            driver.find_element(By.CSS_SELECTOR, "input[type='password']").send_keys(PASSWORD)
-            driver.find_element(By.CSS_SELECTOR, "button[type='submit']").click()
-            time.sleep(2)
-
-        log_func(f"[{index}] Account ready - browser stays open")
-
-    except Exception as e:
-        log_func(f"[{index}] Error: {e}")
-        if driver:
-            try:
-                driver.save_screenshot(f"error_{index}.png")
-                driver.quit()
-                with _drivers_lock:
-                    if driver in _active_drivers:
-                        _active_drivers.remove(driver)
-            except:
-                pass
+# Set AppUserModelID so Windows taskbar displays custom icon properly
+try:
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+except Exception:
+    pass
 
 
 class MovieFlowApp:
+    """Main application controller for Movie Flow AI."""
+
     def __init__(self):
-        import customtkinter as ctk
         self.window = ctk.CTk()
-        self.ui = AppUI(self.window, "Movie Flow", "v2.0", self._start, self._stop)
+        self.driver_manager = DriverManager()
+        self.account_creator = AccountCreator(self.driver_manager)
+
         self.running = False
+        self.ui = AppUI(
+            self.window,
+            APP_NAME,
+            APP_VERSION,
+            on_start=self._start,
+            on_stop=self._stop,
+        )
+
+        # Handle window close event cleanly
+        self.window.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _start(self):
+        """Start parallel account creation process."""
+        if self.running:
+            return
+
         try:
-            n = int(self.ui.count_var.get())
-        except:
-            n = 1
+            target_count = int(self.ui.count_var.get().strip())
+            if target_count < 1:
+                target_count = 1
+        except Exception:
+            target_count = 3
+            self.ui.count_var.set("3")
+
         self.running = True
         self.ui.start_btn.configure(state="disabled")
         self.ui.stop_btn.configure(state="normal")
-        self.ui.status_text.set("running")
-        self.ui.stat_target.configure(text=str(n))
+        self.ui.status_text.set("BERJALAN")
+        self.ui.status_badge.configure(text_color="#06B6D4")
+
+        self.ui.stat_target.configure(text=str(target_count))
         self.ui.stat_ok.configure(text="0")
         self.ui.stat_fail.configure(text="0")
-        threading.Thread(target=self._run_parallel, args=(n,), daemon=True).start()
+
+        self.ui.log(f"Memulai pembuatan {target_count} akun secara paralel...")
+
+        worker_thread = threading.Thread(
+            target=self._run_parallel,
+            args=(target_count,),
+            daemon=True,
+        )
+        worker_thread.start()
 
     def _stop(self):
+        """Request immediate stop and cleanup active browsers."""
+        if not self.running:
+            return
+
         self.running = False
-        self.ui.log("Menghentikan semua...")
-        self.window.after(2000, self._force_close)
+        self.ui.status_text.set("MENGHENTIKAN...")
+        self.ui.status_badge.configure(text_color="#EF4444")
+        self.ui.stop_btn.configure(state="disabled")
+        self.ui.log("Menghentikan seluruh proses & menutup browser aktif...")
 
-    def _force_close(self):
-        close_all_drivers()
-        self.ui.log("Semua browser ditutup")
-        self._reset_ui("dihentikan")
+        # Run close in a separate thread so UI does not freeze
+        threading.Thread(target=self._cleanup_and_reset, daemon=True).start()
 
-    def _reset_ui(self, status):
+    def _cleanup_and_reset(self):
+        """Close drivers and restore UI state."""
+        self.driver_manager.close_all()
+        self.window.after(0, lambda: self._reset_ui("DIHENTIKAN"))
+        self.window.after(0, lambda: self.ui.log("Seluruh browser aktif berhasil ditutup."))
+
+    def _reset_ui(self, status: str):
+        """Reset buttons and status badge in main thread."""
         self.ui.start_btn.configure(state="normal")
         self.ui.stop_btn.configure(state="disabled")
         self.ui.status_text.set(status)
+        self.ui.status_badge.configure(text_color="#FAFAFA")
 
-    def _run_parallel(self, n):
-        s, f = 0, 0
+    def _run_parallel(self, target_count: int):
+        """Execute account creation workers inside thread pool."""
+        success_count = 0
+        fail_count = 0
+        stats_lock = threading.Lock()
 
-        def log_wrapper(idx, m):
-            self.window.after(0, self.ui.log, f"[{idx}] {m}")
+        def safe_log(message: str):
+            self.window.after(0, self.ui.log, message)
 
-        with ThreadPoolExecutor(max_workers=n) as ex:
+        def stop_checker() -> bool:
+            return not self.running
+
+        with ThreadPoolExecutor(max_workers=target_count) as executor:
             futures = {}
-            for i in range(1, n + 1):
-                futures[ex.submit(create_account, i,
-                                  lambda idx=i, m="": log_wrapper(idx, m),
-                                  stop_check=lambda: not self.running)] = i
+            for i in range(1, target_count + 1):
+                if stop_checker():
+                    break
+                task = executor.submit(
+                    self.account_creator.create,
+                    index=i,
+                    log=safe_log,
+                    stop_check=stop_checker,
+                )
+                futures[task] = i
 
-            for fut in as_completed(futures):
-                r = fut.result()
-                if r:
-                    s += 1
-                else:
-                    f += 1
-                self.window.after(0, lambda ok=s, fl=f: (
-                    self.ui.stat_ok.configure(text=str(ok)),
-                    self.ui.stat_fail.configure(text=str(fl)),
-                ))
+            for future in as_completed(futures):
+                idx = futures[future]
+                try:
+                    is_success = bool(future.result())
+                except Exception as err:
+                    safe_log(f"[{idx}] Exception: {err}")
+                    is_success = False
+
+                with stats_lock:
+                    if is_success:
+                        success_count += 1
+                    else:
+                        fail_count += 1
+
+                    cur_ok = success_count
+                    cur_fail = fail_count
+
+                    self.window.after(
+                        0,
+                        lambda ok=cur_ok, fl=cur_fail: (
+                            self.ui.stat_ok.configure(text=str(ok)),
+                            self.ui.stat_fail.configure(text=str(fl)),
+                        ),
+                    )
 
         self.running = False
-        self.window.after(0, lambda: self._reset_ui("selesai"))
-        self.window.after(0, lambda: self.ui.log("Selesai"))
+        final_status = "SELESAI" if not stop_checker() else "DIHENTIKAN"
+        self.window.after(0, lambda: self._reset_ui(final_status))
+        self.window.after(
+            0,
+            lambda: self.ui.log(
+                f"Batch selesai. Berhasil: {success_count} | Gagal: {fail_count}"
+            ),
+        )
+
+    def _on_close(self):
+        """Handle application exit gracefully."""
+        self.running = False
+        try:
+            self.driver_manager.close_all()
+        except Exception:
+            pass
+        self.window.destroy()
 
     def run(self):
+        """Start CustomTkinter main event loop."""
         self.window.mainloop()
 
 
 if __name__ == "__main__":
-    MovieFlowApp().run()
-
+    app = MovieFlowApp()
+    app.run()

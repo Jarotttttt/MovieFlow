@@ -1,20 +1,23 @@
-# Build output
+# Build & packaging output
 dist/
 build/
-*.spec
-__pycache__/
 *.pyc
 *.pyo
+__pycache__/
 
-# IDE
+# Screenshots & logs
+error_*.png
+*.log
+
+# IDE & Editor
 .idea/
 .vscode/
 *.swp
 *.swo
 
-# OS
+# OS files
 Thumbs.db
 .DS_Store
 
-# Temp
+# Temporary files
 *.tmp
